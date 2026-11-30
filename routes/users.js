@@ -10,9 +10,127 @@ require('dotenv').config();
 
 const langs = (lang) => {
 
-    let langData = require('../langs/users/' + lang + '.json');
-    return langData;
+    let target = lang || 'esp';
+    if (String(target) === '1') target = 'esp';
+    if (String(target) === '2') target = 'en';
+    try {
+        let langData = require('../langs/users/' + target + '.json');
+        return langData;
+    } catch (e) {
+        return require('../langs/users/esp.json');
+    }
 
+}
+
+const checkUserProfileCompleteness = (u) => {
+    if (!u) return false;
+    const hasVal = (v) => v !== null && v !== undefined && String(v).trim() !== '' && String(v).trim() !== 'null' && String(v).trim() !== 'undefined';
+    const hasFirstName = hasVal(u.first_name || u.firstName);
+    const hasLastName = hasVal(u.last_name || u.lastName);
+    const hasDocType = hasVal(u.document_type_id || u.documentTypeId);
+    const hasDoc = hasVal(u.document_id || u.document);
+    const hasBirthday = hasVal(u.birthday);
+    const hasGender = hasVal(u.gender_id || u.genderId);
+    const hasBlood = hasVal(u.blood_type_id || u.bloodTypeId);
+    const hasPhoneCode = hasVal(u.country_phone_code || u.countryPhoneCode);
+    const hasPhone = hasVal(u.phone_number || u.phoneNumber);
+    const hasEmergPhoneCode = hasVal(u.country_emergency_phone_code || u.countryEmergencyPhoneCode);
+    const hasEmergPhone = hasVal(u.emergency_phone_number || u.emergencyPhoneNumber);
+    const hasMedical = hasVal(u.medical_condition || u.medicalCondition);
+
+    return hasFirstName && hasLastName && hasDocType && hasDoc && hasBirthday && 
+           hasGender && hasBlood && hasPhoneCode && hasPhone && 
+           hasEmergPhoneCode && hasEmergPhone && hasMedical;
+};
+
+async function syncRetosUser(geekUserId, data = {}) {
+    if (!geekUserId) return null;
+    try {
+        const geekSchema = process.env.DB_USER_GEEK_SCHEMA || 'geekst';
+        const isNumericGeekId = /^\d+$/.test(String(geekUserId).trim());
+        const userFilterQuery = isNumericGeekId
+            ? `SELECT u.* FROM \`${geekSchema}\`.users u WHERE u.user_id = ? LIMIT 1`
+            : `SELECT u.* FROM \`${geekSchema}\`.users u INNER JOIN \`${geekSchema}\`.user_secure_id usi ON usi.user_id = u.user_id WHERE usi.secure_id = ? LIMIT 1`;
+        const [geekRows] = await db.promise().query(userFilterQuery, [geekUserId]);
+        const gUser = geekRows && geekRows.length > 0 ? geekRows[0] : null;
+
+        const email = gUser?.email || data.email || null;
+        const username = gUser?.username || data.username || null;
+        const firstName = gUser?.first_name || data.firstName || null;
+        const lastName = gUser?.last_name || data.lastName || null;
+        const middleName = gUser?.middle_name || data.middleName || null;
+        const secondLastName = gUser?.second_last_name || data.secondLastName || null;
+        const nickname = gUser?.nickname || data.nickname || null;
+        const documentTypeId = gUser?.document_type_id || data.documentTypeId || null;
+        const documentId = gUser?.document_id || data.documentId || null;
+        const bloodTypeId = gUser?.blood_type_id || data.bloodTypeId || null;
+        const genderId = gUser?.gender_id || data.genderId || null;
+        const birthday = gUser?.birthday || data.birthday || null;
+        const avatar = gUser?.avatar || data.avatar || null;
+        const countryPhoneCode = gUser?.country_phone_code || data.countryPhoneCode || null;
+        const phoneNumber = gUser?.phone_number || data.phoneNumber || null;
+        const countryEmergencyPhoneCode = gUser?.country_emergency_phone_code || data.countryEmergencyPhoneCode || null;
+        const emergencyPhoneNumber = gUser?.emergency_phone_number || data.emergencyPhoneNumber || null;
+        const medicalCondition = gUser?.medical_condition || data.medicalCondition || null;
+
+        const [existing] = await db.promise().query(
+            `SELECT user_id FROM retos.users WHERE geek_user_id = ? OR (email IS NOT NULL AND LOWER(email) = LOWER(?)) LIMIT 1`,
+            [geekUserId, email || '']
+        );
+
+        if (existing && existing.length > 0) {
+            await db.promise().query(
+                `UPDATE retos.users SET
+                    geek_user_id = COALESCE(?, geek_user_id),
+                    first_name = COALESCE(?, first_name),
+                    middle_name = COALESCE(?, middle_name),
+                    last_name = COALESCE(?, last_name),
+                    second_last_name = COALESCE(?, second_last_name),
+                    nickname = COALESCE(?, nickname),
+                    email = COALESCE(?, email),
+                    username = COALESCE(?, username),
+                    document_type_id = COALESCE(?, document_type_id),
+                    document_id = COALESCE(?, document_id),
+                    blood_type_id = COALESCE(?, blood_type_id),
+                    gender_id = COALESCE(?, gender_id),
+                    birthday = COALESCE(?, birthday),
+                    avatar = COALESCE(?, avatar),
+                    country_phone_code = COALESCE(?, country_phone_code),
+                    phone_number = COALESCE(?, phone_number),
+                    country_emergency_phone_code = COALESCE(?, country_emergency_phone_code),
+                    emergency_phone_number = COALESCE(?, emergency_phone_number),
+                    medical_condition = COALESCE(?, medical_condition),
+                    login_date = NOW()
+                 WHERE user_id = ?`,
+                [
+                    geekUserId, firstName, middleName, lastName, secondLastName, nickname,
+                    email, username, documentTypeId, documentId, bloodTypeId, genderId,
+                    birthday, avatar, countryPhoneCode, phoneNumber, countryEmergencyPhoneCode,
+                    emergencyPhoneNumber, medicalCondition, existing[0].user_id
+                ]
+            );
+            return existing[0].user_id;
+        } else {
+            const [insertRes] = await db.promise().query(
+                `INSERT INTO retos.users (
+                    geek_user_id, first_name, middle_name, last_name, second_last_name, nickname,
+                    email, username, document_type_id, document_id, blood_type_id, gender_id,
+                    birthday, avatar, country_phone_code, phone_number, country_emergency_phone_code,
+                    emergency_phone_number, medical_condition, status_id, login_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
+                [
+                    geekUserId, firstName, middleName, lastName, secondLastName, nickname,
+                    email, username, documentTypeId, documentId, bloodTypeId, genderId,
+                    birthday, avatar, countryPhoneCode, phoneNumber, countryEmergencyPhoneCode,
+                    emergencyPhoneNumber, medicalCondition
+                ]
+            );
+            return insertRes.insertId;
+        }
+    } catch (err) {
+        console.error('Error synchronizing user to retos.users:', err);
+        return null;
+    }
 }
 
 router.post('/activate-user-account', async function (req, res, next) {
@@ -593,22 +711,28 @@ router.get('/get-user-data', async function (req, res, next) {
         .then(async function (rs) {
 
             let localUserData = await usersModel.userData(userId);
+            let hasPersonalData = false;
             if (rs.data && rs.data.response && rs.data.response.userData) {
                 rs.data.response.userData.local_user_id = localUserData ? localUserData.user_id : null;
                 try {
                     const dbConn = require('../config/database.js');
                     const geekSchema = process.env.DB_USER_GEEK_SCHEMA || 'geekst';
-                    const [avatarRows] = await dbConn.promise().query(
-                        `SELECT u.avatar FROM \`${geekSchema}\`.users u
-                         LEFT JOIN \`${geekSchema}\`.user_secure_id usi ON usi.user_id = u.user_id
-                         WHERE usi.secure_id = ? OR u.user_id = ? LIMIT 1`,
-                        [userId, userId]
-                    );
-                    if (avatarRows && avatarRows.length > 0 && avatarRows[0].avatar) {
-                        rs.data.response.userData.avatar = avatarRows[0].avatar;
+                    const isNumericUserId = /^\d+$/.test(String(userId).trim());
+                    const profileQuery = isNumericUserId
+                        ? `SELECT u.* FROM \`${geekSchema}\`.users u WHERE u.user_id = ? LIMIT 1`
+                        : `SELECT u.* FROM \`${geekSchema}\`.users u INNER JOIN \`${geekSchema}\`.user_secure_id usi ON usi.user_id = u.user_id WHERE usi.secure_id = ? LIMIT 1`;
+                    const [profileRows] = await dbConn.promise().query(profileQuery, [userId]);
+                    if (profileRows && profileRows.length > 0) {
+                        if (profileRows[0].avatar) {
+                            rs.data.response.userData.avatar = profileRows[0].avatar;
+                        }
+                        hasPersonalData = checkUserProfileCompleteness(profileRows[0]);
+                    } else if (rs.data.response.userData) {
+                        hasPersonalData = checkUserProfileCompleteness(rs.data.response.userData);
                     }
+                    await syncRetosUser(userId);
                 } catch (e) {
-                    console.error('Error fetching avatar in get-user-data:', e);
+                    console.error('Error fetching profile in get-user-data:', e);
                 }
             }
 
@@ -626,7 +750,8 @@ router.get('/get-user-data', async function (req, res, next) {
                 message: message,
                 status: rs.data.response.status,
                 statusCode: rs.data.response.statusCode,
-                userData: rs.data.response.userData
+                userData: rs.data.response.userData,
+                needsPersonalData: !hasPersonalData
             });
 
         })
@@ -644,7 +769,7 @@ router.post('/sign-in', async function (req, res, next) {
 
     const email = req.query.email;
     let langId = req.query.langId;
-    let accessCode = req.query.accessCode;
+    let accessCode = req.query.accessCode ? String(req.query.accessCode).replace(/\s+/g, '') : '';
     let params = { accessCode: accessCode, email: email, langId: langId };
     const langData = langs(langId);
     var message = "";
@@ -664,20 +789,24 @@ router.post('/sign-in', async function (req, res, next) {
                 message = langData.signIn.success;
 
                 let userAvatar = rs.data.response.avatar || null;
+                let hasPersonalData = false;
                 try {
                     const dbConn = require('../config/database.js');
                     const geekSchema = process.env.DB_USER_GEEK_SCHEMA || 'geekst';
-                    const [avatarRows] = await dbConn.promise().query(
-                        `SELECT u.avatar FROM \`${geekSchema}\`.users u
-                         LEFT JOIN \`${geekSchema}\`.user_secure_id usi ON usi.user_id = u.user_id
-                         WHERE usi.secure_id = ? OR u.user_id = ? LIMIT 1`,
-                        [rs.data.response.userId, rs.data.response.userId]
-                    );
-                    if (avatarRows && avatarRows.length > 0 && avatarRows[0].avatar) {
-                        userAvatar = avatarRows[0].avatar;
+                    const isNumericRespId = /^\d+$/.test(String(rs.data.response.userId).trim());
+                    const profileQuery = isNumericRespId
+                        ? `SELECT u.* FROM \`${geekSchema}\`.users u WHERE u.user_id = ? LIMIT 1`
+                        : `SELECT u.* FROM \`${geekSchema}\`.users u INNER JOIN \`${geekSchema}\`.user_secure_id usi ON usi.user_id = u.user_id WHERE usi.secure_id = ? LIMIT 1`;
+                    const [profileRows] = await dbConn.promise().query(profileQuery, [rs.data.response.userId]);
+                    if (profileRows && profileRows.length > 0) {
+                        if (profileRows[0].avatar) {
+                            userAvatar = profileRows[0].avatar;
+                        }
+                        hasPersonalData = checkUserProfileCompleteness(profileRows[0]);
                     }
+                    await syncRetosUser(rs.data.response.userId, { email });
                 } catch (e) {
-                    console.error('Error fetching avatar on sign-in:', e);
+                    console.error('Error fetching profile on sign-in:', e);
                 }
 
                 userData = {
@@ -687,21 +816,23 @@ router.post('/sign-in', async function (req, res, next) {
                     id: rs.data.response.userId,
                     name: rs.data.response.name,
                     username: rs.data.response.username,
-                    userStatusId: rs.data.userStatusId
+                    userStatusId: rs.data.response.userStatusId || rs.data.userStatusId || 1,
+                    needsPersonalData: !hasPersonalData
                 };
 
                 res.send({
                     message: message,
                     status: rs.data.response.status,
                     statusCode: rs.data.response.statusCode,
-                    userData: userData
+                    userData: userData,
+                    needsPersonalData: !hasPersonalData
                 });
 
             } else {
 
                 if (statusCode === 2) {
 
-                    let accessCode = rs.data.response.accessCode.replace(/(\d{3})(\d{3})/, "$1 $2");
+                    let accessCode = rs.data.response.accessCode;
                     let emailParams = { accessCode: accessCode, email: email, langId: langId };
                     let mailRs = await mail.userAccessCode(emailParams);
 
@@ -865,7 +996,19 @@ router.post('/google-sign-in', async function (req, res, next) {
                 userAvatar = googlePicture;
             }
 
+            const [profileRows] = await db.promise().query(
+                `SELECT u.avatar, u.document_id, u.first_name, u.last_name, u.birthday, u.gender_id, u.blood_type_id, u.phone_number 
+                 FROM \`${geekSchema}\`.users u 
+                 WHERE u.user_id = ? LIMIT 1`,
+                [existingUser.user_id]
+            );
+            let hasPersonalData = false;
+            if (profileRows && profileRows.length > 0) {
+                hasPersonalData = checkUserProfileCompleteness(profileRows[0]);
+            }
+
             await usersModel.signIn([secureId, langId]);
+            await syncRetosUser(secureId, { email, username: existingUser.username, firstName: existingUser.first_name, lastName: existingUser.last_name, avatar: userAvatar || googlePicture });
 
             userData = {
                 avatar: userAvatar || googlePicture || 'default-avatar.webp',
@@ -874,7 +1017,8 @@ router.post('/google-sign-in', async function (req, res, next) {
                 id: secureId,
                 name: existingUser.first_name || existingUser.username,
                 username: existingUser.username,
-                userStatusId: currentStatus
+                userStatusId: currentStatus,
+                needsPersonalData: !hasPersonalData
             };
 
         } else {
@@ -915,6 +1059,7 @@ router.post('/google-sign-in', async function (req, res, next) {
             );
 
             await usersModel.signIn([secureId, langId]);
+            await syncRetosUser(secureId, { email, username: finalUsername, firstName, lastName, avatar: googlePicture });
 
             userData = {
                 avatar: googlePicture || 'default-avatar.webp',
@@ -923,7 +1068,9 @@ router.post('/google-sign-in', async function (req, res, next) {
                 id: secureId,
                 name: firstName || finalUsername,
                 username: finalUsername,
-                userStatusId: 1
+                userStatusId: 1,
+                isNewUser: true,
+                needsPersonalData: true
             };
         }
 
@@ -931,7 +1078,8 @@ router.post('/google-sign-in', async function (req, res, next) {
             message: langData.signIn?.success || 'Bienvenid@, pronto será redireccionad@',
             status: 'success',
             statusCode: 1,
-            userData: userData
+            userData: userData,
+            needsPersonalData: userData.needsPersonalData
         });
 
     } catch (err) {
@@ -1145,7 +1293,31 @@ router.post('/update-user-data', async function (req, res, next) {
 
             } else if (rs.data.response.statusCode === 5) {
 
-                message = langData.updateUserData.error.documentExists || rs.data.response.message;
+                let existingEmail = null;
+                try {
+                    const dbConn = require('../config/database.js').promise();
+                    const geekSchema = process.env.DB_USER_GEEK_SCHEMA || 'geekst';
+                    const [existingUsers] = await dbConn.query(
+                        `SELECT u.email FROM ${geekSchema}.users u
+                         LEFT JOIN ${geekSchema}.user_secure_id usi ON usi.user_id = u.user_id
+                         WHERE u.document_id = ? AND u.document_type_id = ? AND u.user_id != ? AND (usi.secure_id IS NULL OR usi.secure_id != ?)
+                         LIMIT 1`,
+                        [payload.document, payload.documentTypeId, userId, userId]
+                    );
+                    if (existingUsers && existingUsers.length > 0 && existingUsers[0].email) {
+                        existingEmail = existingUsers[0].email;
+                    }
+                } catch (findErr) {
+                    console.error('Error buscando email de usuario con documento existente en api-retos:', findErr);
+                }
+
+                if (existingEmail) {
+                    message = `El número de documento ya se encuentra registrado con el correo ${existingEmail}. Si ya posees una cuenta, por favor inicia sesión con dicho correo.`;
+                } else if (rs.data.response && rs.data.response.message && rs.data.response.message.includes('@')) {
+                    message = rs.data.response.message;
+                } else {
+                    message = langData.updateUserData.error.documentExists || rs.data.response.message || 'El número de documento ya se encuentra registrado con otro usuario.';
+                }
 
             } else {
 

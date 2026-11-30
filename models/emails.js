@@ -64,7 +64,8 @@ const userAccessCode = async (params) => {
     let locale = translation(params.langId);
     params.from = '"Sumando Kilometros" <contacto@sumandokilometros.com.ve>';
     params.lang = locale;
-    params.locals = { accessCode: params.accessCode };
+    const cleanCode = params.accessCode ? String(params.accessCode).replace(/\s+/g, '') : '';
+    params.locals = { accessCode: cleanCode };
     params.template = 'userAccessCode/' + locale;
 
     let mailRs = await sendEmailTemplate(params);
