@@ -27,20 +27,16 @@ const checkUserProfileCompleteness = (u) => {
     const hasVal = (v) => v !== null && v !== undefined && String(v).trim() !== '' && String(v).trim() !== 'null' && String(v).trim() !== 'undefined';
     const hasFirstName = hasVal(u.first_name || u.firstName);
     const hasLastName = hasVal(u.last_name || u.lastName);
-    const hasDocType = hasVal(u.document_type_id || u.documentTypeId);
     const hasDoc = hasVal(u.document_id || u.document);
     const hasBirthday = hasVal(u.birthday);
     const hasGender = hasVal(u.gender_id || u.genderId);
     const hasBlood = hasVal(u.blood_type_id || u.bloodTypeId);
-    const hasPhoneCode = hasVal(u.country_phone_code || u.countryPhoneCode);
     const hasPhone = hasVal(u.phone_number || u.phoneNumber);
-    const hasEmergPhoneCode = hasVal(u.country_emergency_phone_code || u.countryEmergencyPhoneCode);
     const hasEmergPhone = hasVal(u.emergency_phone_number || u.emergencyPhoneNumber);
     const hasMedical = hasVal(u.medical_condition || u.medicalCondition);
 
-    return hasFirstName && hasLastName && hasDocType && hasDoc && hasBirthday && 
-           hasGender && hasBlood && hasPhoneCode && hasPhone && 
-           hasEmergPhoneCode && hasEmergPhone && hasMedical;
+    return hasFirstName && hasLastName && hasDoc && hasBirthday && 
+           hasGender && hasBlood && hasPhone && hasEmergPhone && hasMedical;
 };
 
 async function syncRetosUser(geekUserId, data = {}) {
@@ -997,7 +993,7 @@ router.post('/google-sign-in', async function (req, res, next) {
             }
 
             const [profileRows] = await db.promise().query(
-                `SELECT u.avatar, u.document_id, u.first_name, u.last_name, u.birthday, u.gender_id, u.blood_type_id, u.phone_number 
+                `SELECT u.* 
                  FROM \`${geekSchema}\`.users u 
                  WHERE u.user_id = ? LIMIT 1`,
                 [existingUser.user_id]
