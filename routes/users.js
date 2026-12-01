@@ -6,6 +6,7 @@ var usersModel = require('../models/users.js');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
+const { validateEmailDomain } = require('../utils/emailValidator.js');
 require('dotenv').config();
 
 const langs = (lang) => {
@@ -239,13 +240,25 @@ router.get('/check-username', async function (req, res, next) {
 
 router.get('/get-access-code', async function (req, res, next) {
 
-    let email = req.query.email;
+    let email = req.query.email ? String(req.query.email).trim() : '';
     let langId = req.query.langId;
     let params = { email: email, langId: langId };
     const langData = langs(langId);
     var message = "";
     var status = "";
     var statusCode = 0;
+
+    // Validación preventiva de sintaxis, typos y registros DNS MX (acepta dominios personalizados válidos)
+    const emailValidation = await validateEmailDomain(email);
+    if (!emailValidation.valid) {
+        return res.send({
+            message: emailValidation.message,
+            status: 'error',
+            statusCode: 5,
+            reason: emailValidation.reason,
+            suggestedEmail: emailValidation.suggestedEmail || null
+        });
+    }
 
     axios.get(process.env.API_GEEKST + '/users/get-access-code', { params: params })
         .then(async function (rs) {
@@ -261,7 +274,14 @@ router.get('/get-access-code', async function (req, res, next) {
 
             } else if (statusCode === 1) {
 
-                db.query("INSERT INTO user_access_code_deliveries (email, delivery_status) VALUES (?, 'PENDING')", [email]);
+                try {
+                    await db.promise().query(
+                        "INSERT INTO user_access_code_deliveries (email, delivery_status) VALUES (?, 'PENDING')",
+                        [email]
+                    );
+                } catch (trackErr) {
+                    console.error('[DELIVERY TRACK] Error insertando registro PENDING:', trackErr.message);
+                }
 
                 let emailParams = { accessCode: rs.data.response.accessCode, email: email, langId: langId };
                 let mailRs = await mail.userAccessCode(emailParams);
@@ -310,29 +330,61 @@ router.post('/mailtrap-webhook', express.json(), async function (req, res) {
         const events = req.body.events || (Array.isArray(req.body) ? req.body : [req.body]);
         if (Array.isArray(events)) {
             for (const evt of events) {
-                const email = evt.email;
-                const eventType = evt.event;
-                const responseMsg = (evt.response || evt.reason || '').toLowerCase();
+                if (!evt || typeof evt !== 'object') continue;
 
-                let status = null;
-                if (eventType === 'bounce') {
-                    status = 'EMAIL_NOT_FOUND';
+                const email = evt.email ? String(evt.email).trim() : '';
+                const eventType = String(evt.event || '').toLowerCase().trim();
+                const rawDetails = [evt.response_code, evt.response, evt.reason, evt.category]
+                    .filter(Boolean)
+                    .join(' | ');
+                const detailsLower = rawDetails.toLowerCase();
+
+                const isMailboxFullMsg =
+                    detailsLower.includes('5.2.2') ||
+                    detailsLower.includes('4.2.2') ||
+                    detailsLower.includes('552') ||
+                    detailsLower.includes('quota') ||
+                    detailsLower.includes('mailbox full') ||
+                    detailsLower.includes('over quota') ||
+                    detailsLower.includes('out of storage') ||
+                    detailsLower.includes('insufficient storage') ||
+                    detailsLower.includes('storage') ||
+                    detailsLower.includes('full');
+
+                const isNotFoundMsg =
+                    detailsLower.includes('5.1.1') ||
+                    detailsLower.includes('5.1.2') ||
+                    detailsLower.includes('550') ||
+                    detailsLower.includes('551') ||
+                    detailsLower.includes('553') ||
+                    detailsLower.includes('user unknown') ||
+                    detailsLower.includes('unknown user') ||
+                    detailsLower.includes('does not exist') ||
+                    detailsLower.includes('no such user') ||
+                    detailsLower.includes('not found') ||
+                    detailsLower.includes('invalid recipient') ||
+                    detailsLower.includes('bad destination') ||
+                    detailsLower.includes('recipient address rejected');
+
+                let deliveryStatus = null;
+
+                if (eventType === 'delivery' || eventType === 'delivered') {
+                    deliveryStatus = 'DELIVERED';
+                } else if (eventType === 'bounce' || eventType === 'reject' || eventType === 'suspension') {
+                    deliveryStatus = isMailboxFullMsg ? 'MAILBOX_FULL' : 'EMAIL_NOT_FOUND';
                 } else if (eventType === 'soft_bounce') {
-                    if (responseMsg.includes('full') || responseMsg.includes('quota') || responseMsg.includes('4.2.2')) {
-                        status = 'MAILBOX_FULL';
-                    } else {
-                        status = 'MAILBOX_FULL';
-                    }
+                    deliveryStatus = isNotFoundMsg ? 'EMAIL_NOT_FOUND' : 'MAILBOX_FULL';
                 }
 
-                if (status && email) {
-                    await db.promise().query(
+                if (deliveryStatus && email) {
+                    const [updateRes] = await db.promise().query(
                         `UPDATE user_access_code_deliveries 
                          SET delivery_status = ?, error_details = ? 
-                         WHERE email = ? 
+                         WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) 
                          ORDER BY id DESC LIMIT 1;`,
-                        [status, evt.response || evt.reason || '', email]
+                        [deliveryStatus, rawDetails || null, email]
                     );
+                    console.log(`[MAILTRAP WEBHOOK] event=${eventType} email=${email} -> ${deliveryStatus} (rows=${updateRes.affectedRows})`);
                 }
             }
         }
@@ -344,15 +396,15 @@ router.post('/mailtrap-webhook', express.json(), async function (req, res) {
 });
 
 router.get('/check-access-code-delivery', async function (req, res) {
-    let email = req.query.email;
+    let email = req.query.email ? String(req.query.email).trim() : '';
     if (!email) {
         return res.json({ status: 'error', deliveryStatus: 'UNKNOWN' });
     }
     try {
         const [rows] = await db.promise().query(
-            `SELECT delivery_status, error_details 
+            `SELECT delivery_status, error_details, updated_at 
              FROM user_access_code_deliveries 
-             WHERE email = ? 
+             WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) 
              ORDER BY id DESC LIMIT 1;`,
             [email]
         );
@@ -360,7 +412,8 @@ router.get('/check-access-code-delivery', async function (req, res) {
             return res.json({
                 status: 'success',
                 deliveryStatus: rows[0].delivery_status,
-                errorDetails: rows[0].error_details
+                errorDetails: rows[0].error_details,
+                updatedAt: rows[0].updated_at
             });
         }
         return res.json({ status: 'success', deliveryStatus: 'PENDING' });
@@ -1090,7 +1143,7 @@ router.post('/google-sign-in', async function (req, res, next) {
 
 router.post('/sign-up', async function (req, res, next) {
 
-    let email = req.query.email;
+    let email = req.query.email ? String(req.query.email).trim() : '';
     let langId = req.query.langId;
     let username = req.query.username;
     let params = { email: email, langId: langId, username: username };
@@ -1098,6 +1151,22 @@ router.post('/sign-up', async function (req, res, next) {
     var message = "";
     var status = "";
     var statusCode = 0;
+
+    // Validación preventiva de sintaxis, typos y registros DNS MX antes de crear la cuenta
+    const emailValidation = await validateEmailDomain(email);
+    if (!emailValidation.valid) {
+        return res.send({
+            avatar: null,
+            message: emailValidation.message,
+            status: 'error',
+            statusCode: 5,
+            reason: emailValidation.reason,
+            suggestedEmail: emailValidation.suggestedEmail || null,
+            userId: null,
+            username: null,
+            userStatusId: null
+        });
+    }
 
     axios.post(process.env.API_GEEKST + '/users/sign-up', null, { params: params })
         .then(async function (rs) {
@@ -1110,6 +1179,15 @@ router.post('/sign-up', async function (req, res, next) {
             userStatusId = (rs.data.response.userStatusId) ? rs.data.response.userStatusId : null;
 
             if (rs.data.response.statusCode === 1) {
+
+                try {
+                    await db.promise().query(
+                        "INSERT INTO user_access_code_deliveries (email, delivery_status) VALUES (?, 'PENDING')",
+                        [email]
+                    );
+                } catch (trackErr) {
+                    console.error('[DELIVERY TRACK] Error insertando registro PENDING en sign-up:', trackErr.message);
+                }
 
                 /*let baseUrl = (process.env.NODE_ENV === 'production') ? process.env.APP_URL+":"+process.env.APP_PORT : process.env.APP_URL;
                 let url = baseUrl+"/activate-user-account?userId="+rs.data.response.userId+"&langId="+langId;*/
