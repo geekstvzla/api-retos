@@ -5,7 +5,8 @@ const API_TIMEOUT_MS = 5000;
 
 function getMailtrapConfig() {
     const accountId = process.env.MAILTRAP_ACCOUNT_ID ? String(process.env.MAILTRAP_ACCOUNT_ID).trim() : '';
-    const apiToken = process.env.MAILTRAP_API_TOKEN ? String(process.env.MAILTRAP_API_TOKEN).trim() : '';
+    const rawToken = process.env.MAILTRAP_API_TOKEN || process.env.MAIL_TOKEN || '';
+    const apiToken = String(rawToken).trim();
     return {
         configured: Boolean(accountId && apiToken),
         accountId,
