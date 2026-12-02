@@ -1245,11 +1245,24 @@ router.post('/google-sign-in', async function (req, res, next) {
 
         if (userRows && userRows.length > 0) {
             const existingUser = userRows[0];
+            let currentStatus = Number(existingUser.status_id);
 
-            if (existingUser.status_id === 2) {
+            // Verificar también si estuviera inactivo en la tabla local retos.users
+            let retosStatus = null;
+            if (existingUser.secure_id) {
+                const [retosUserRows] = await db.promise().query(
+                    `SELECT status_id FROM users WHERE geek_user_id = ? LIMIT 1`,
+                    [existingUser.secure_id]
+                );
+                if (retosUserRows && retosUserRows.length > 0) {
+                    retosStatus = Number(retosUserRows[0].status_id);
+                }
+            }
+
+            if (currentStatus === 2 || retosStatus === 2) {
                 return res.send({
-                    message: langData.accessCode?.warning?.userInactive || 'Su cuenta está en estado INACTIVO.',
-                    status: 'warning',
+                    message: langData.accessCode?.warning?.userInactive || 'Su cuenta está en estado <b>INACTIVO</b>.',
+                    status: 'error',
                     statusCode: 5
                 });
             }
@@ -1264,7 +1277,6 @@ router.post('/google-sign-in', async function (req, res, next) {
                 );
             }
 
-            let currentStatus = existingUser.status_id;
             if (currentStatus === 3) {
                 await db.promise().query(
                     `UPDATE \`${geekSchema}\`.users SET status_id = 1 WHERE user_id = ?`,
