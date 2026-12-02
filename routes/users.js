@@ -130,13 +130,222 @@ async function syncRetosUser(geekUserId, data = {}) {
     }
 }
 
+let pendingRegTableReady = false;
+async function ensurePendingRegistrationsTable() {
+    if (pendingRegTableReady) return;
+    try {
+        await db.promise().query(`
+            CREATE TABLE IF NOT EXISTS \`pending_user_registrations\` (
+              \`id\` INT NOT NULL AUTO_INCREMENT,
+              \`email\` VARCHAR(255) NOT NULL,
+              \`username\` VARCHAR(100) NOT NULL,
+              \`activation_code\` VARCHAR(32) NOT NULL,
+              \`lang_id\` VARCHAR(10) NOT NULL DEFAULT 'esp',
+              \`expires_at\` DATETIME NOT NULL,
+              \`created_at\` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (\`id\`),
+              KEY \`idx_pending_reg_email\` (\`email\`),
+              KEY \`idx_pending_reg_username\` (\`username\`),
+              KEY \`idx_pending_reg_expires\` (\`expires_at\`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        `);
+        pendingRegTableReady = true;
+    } catch (err) {
+        console.error('[PENDING REG] Error verificando tabla pending_user_registrations:', err.message);
+    }
+}
+
+async function waitForDeliveryWebhook(deliveryId, maxWaitMs = 12000, pollIntervalMs = 1000) {
+    if (!deliveryId) return { deliveryStatus: 'PENDING', errorDetails: null };
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
+        try {
+            const [rows] = await db.promise().query(
+                'SELECT delivery_status, error_details FROM user_access_code_deliveries WHERE id = ? LIMIT 1',
+                [deliveryId]
+            );
+            if (rows && rows.length > 0 && rows[0].delivery_status && rows[0].delivery_status !== 'PENDING') {
+                return {
+                    deliveryStatus: rows[0].delivery_status,
+                    errorDetails: rows[0].error_details || null
+                };
+            }
+        } catch (err) {
+            console.error('[DELIVERY WAIT] Error consultando estado de entrega:', err.message);
+            break;
+        }
+    }
+    return { deliveryStatus: 'PENDING', errorDetails: null };
+}
+
 router.post('/activate-user-account', async function (req, res, next) {
 
-    let code = req.query.code;
-    const langId = req.query.langId;
-    let userId = req.query.userId;
-    let params = { userId: userId, code: code, langId: langId };
+    let code = req.query.code ? String(req.query.code).replace(/\s+/g, '') : '';
+    const langId = req.query.langId || 'esp';
+    let userId = req.query.userId ? String(req.query.userId).trim() : '';
+    let email = req.query.email ? String(req.query.email).trim() : '';
     const langData = langs(langId);
+
+    try {
+        // 1. Verificar si corresponde a un pre-registro pendiente (verificación previa de correo)
+        if (email) {
+            await ensurePendingRegistrationsTable();
+            const [pendingRows] = await db.promise().query(
+                `SELECT * FROM pending_user_registrations 
+                 WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) 
+                 ORDER BY id DESC LIMIT 1`,
+                [email]
+            );
+
+            if (pendingRows && pendingRows.length > 0) {
+                const pending = pendingRows[0];
+
+                // Verificar si el código expiró
+                if (new Date(pending.expires_at).getTime() < Date.now()) {
+                    const newCode = String(Math.floor(100000 + Math.random() * 900000));
+                    await db.promise().query(
+                        `UPDATE pending_user_registrations 
+                         SET activation_code = ?, expires_at = DATE_ADD(NOW(), INTERVAL 15 MINUTE) 
+                         WHERE id = ?`,
+                        [newCode, pending.id]
+                    );
+                    try {
+                        await db.promise().query(
+                            "INSERT INTO user_access_code_deliveries (email, delivery_status) VALUES (?, 'PENDING')",
+                            [pending.email]
+                        );
+                    } catch (trackErr) {
+                        console.error('[DELIVERY TRACK] Error insertando PENDING en reenvío:', trackErr.message);
+                    }
+                    const mailRs = await mail.newUserAccount({
+                        activationCode: newCode,
+                        email: pending.email,
+                        langId: langId
+                    });
+                    if (mailRs.statusCode === 4) {
+                        return res.send({
+                            message: mailRs.message,
+                            status: mailRs.status,
+                            statusCode: mailRs.statusCode,
+                            userStatusId: null
+                        });
+                    }
+                    return res.send({
+                        message: langData.activateUserAccount.warning.codeExpired,
+                        status: 'warning',
+                        statusCode: 4,
+                        userStatusId: null
+                    });
+                }
+
+                // Verificar coincidencia del código
+                if (code.toLowerCase() !== String(pending.activation_code).trim().toLowerCase()) {
+                    return res.send({
+                        message: langData.activateUserAccount.error.incorrectCode,
+                        status: 'error',
+                        statusCode: 5,
+                        userStatusId: null
+                    });
+                }
+
+                // Código válido: crear ahora el usuario definitivo en api-users y activarlo inmediatamente
+                const signUpRs = await axios.post(
+                    process.env.API_GEEKST + '/users/sign-up',
+                    null,
+                    { params: { email: pending.email, username: pending.username, langId: langId } }
+                );
+
+                const suResp = signUpRs.data && signUpRs.data.response ? signUpRs.data.response : {};
+
+                if (suResp.statusCode === 1 && suResp.userId) {
+                    const createdUserId = suResp.userId;
+                    const apiActivationCode = suResp.activationCode;
+                    const createdAvatar = suResp.userAvatar || 'default-avatar.webp';
+                    const createdUsername = suResp.username || pending.username;
+
+                    // Activar la cuenta recién creada en api-users (status_id = 1)
+                    const actRs = await axios.post(
+                        process.env.API_GEEKST + '/users/activate-user-account',
+                        null,
+                        { params: { userId: createdUserId, code: apiActivationCode, langId: langId } }
+                    );
+
+                    const actResp = actRs.data && actRs.data.response ? actRs.data.response : {};
+                    const finalStatusId = actResp.userStatusId || 1;
+
+                    // Registrar sesión local en retos y sincronizar tabla retos.users
+                    await usersModel.signIn([createdUserId, langId]);
+                    await syncRetosUser(createdUserId, {
+                        email: pending.email,
+                        username: createdUsername,
+                        avatar: createdAvatar
+                    });
+
+                    // Limpiar el pre-registro temporal
+                    await db.promise().query('DELETE FROM pending_user_registrations WHERE id = ?', [pending.id]);
+
+                    return res.send({
+                        message: langData.activateUserAccount.success,
+                        status: 'success',
+                        statusCode: 1,
+                        userStatusId: finalStatusId,
+                        userData: {
+                            avatar: createdAvatar,
+                            documentId: '',
+                            email: pending.email,
+                            id: createdUserId,
+                            name: createdUsername,
+                            username: createdUsername,
+                            userStatusId: finalStatusId,
+                            needsPersonalData: true
+                        }
+                    });
+                } else if (suResp.statusCode === 2) {
+                    await db.promise().query('DELETE FROM pending_user_registrations WHERE id = ?', [pending.id]);
+                    return res.send({
+                        message: langData.signUp.error.alreadyRegisteredEmail,
+                        status: 'error',
+                        statusCode: 2,
+                        userStatusId: null
+                    });
+                } else if (suResp.statusCode === 3) {
+                    await db.promise().query('DELETE FROM pending_user_registrations WHERE id = ?', [pending.id]);
+                    return res.send({
+                        message: langData.signUp.warning.alreadyRegisteredUsername,
+                        status: 'warning',
+                        statusCode: 3,
+                        userStatusId: null
+                    });
+                } else {
+                    return res.send({
+                        message: suResp.message || langData.signUp.error.other,
+                        status: 'error',
+                        statusCode: 0,
+                        userStatusId: null
+                    });
+                }
+            } else if (!userId || userId === 'null' || userId === 'undefined') {
+                return res.send({
+                    message: 'Tu solicitud de registro expiró o el correo no pudo ser verificado. Por favor intenta registrarte nuevamente.',
+                    status: 'error',
+                    statusCode: 0,
+                    userStatusId: null
+                });
+            }
+        }
+    } catch (pendingErr) {
+        console.error('[ACTIVATE PENDING REG ERROR]:', pendingErr);
+        return res.status(500).send({
+            message: 'Ocurrió un error al activar tu cuenta. Por favor intenta nuevamente.',
+            status: 'error',
+            statusCode: 0,
+            userStatusId: null
+        });
+    }
+
+    // 2. Flujo legacy para usuarios ya existentes en estatus 3
+    let params = { userId: userId, code: code, langId: langId };
 
     axios.post(process.env.API_GEEKST + '/users/activate-user-account', null, { params: params })
         .then(async function (rs) {
@@ -384,6 +593,17 @@ router.post('/mailtrap-webhook', express.json(), async function (req, res) {
                          ORDER BY id DESC LIMIT 1;`,
                         [deliveryStatus, rawDetails || null, email]
                     );
+                    if (deliveryStatus === 'EMAIL_NOT_FOUND' || deliveryStatus === 'MAILBOX_FULL') {
+                        try {
+                            await ensurePendingRegistrationsTable();
+                            await db.promise().query(
+                                `DELETE FROM pending_user_registrations WHERE LOWER(TRIM(email)) = LOWER(TRIM(?));`,
+                                [email]
+                            );
+                        } catch (cleanErr) {
+                            console.error('[MAILTRAP WEBHOOK] Error limpiando pre-registro:', cleanErr.message);
+                        }
+                    }
                     console.log(`[MAILTRAP WEBHOOK] event=${eventType} email=${email} -> ${deliveryStatus} (rows=${updateRes.affectedRows})`);
                 }
             }
@@ -1144,15 +1364,11 @@ router.post('/google-sign-in', async function (req, res, next) {
 router.post('/sign-up', async function (req, res, next) {
 
     let email = req.query.email ? String(req.query.email).trim() : '';
-    let langId = req.query.langId;
-    let username = req.query.username;
-    let params = { email: email, langId: langId, username: username };
+    let langId = req.query.langId || 'esp';
+    let username = req.query.username ? String(req.query.username).trim().toLowerCase() : '';
     const langData = langs(langId);
-    var message = "";
-    var status = "";
-    var statusCode = 0;
 
-    // Validación preventiva de sintaxis, typos y registros DNS MX antes de crear la cuenta
+    // 1. Validación preventiva de sintaxis, typos y registros DNS MX antes de continuar
     const emailValidation = await validateEmailDomain(email);
     if (!emailValidation.valid) {
         return res.send({
@@ -1168,75 +1384,151 @@ router.post('/sign-up', async function (req, res, next) {
         });
     }
 
-    axios.post(process.env.API_GEEKST + '/users/sign-up', null, { params: params })
-        .then(async function (rs) {
+    try {
+        const geekSchema = process.env.DB_USER_GEEK_SCHEMA || 'geekst';
 
-            status = rs.data.response.status;
-            statusCode = rs.data.response.statusCode;
-            userId = (rs.data.response.userId) ? rs.data.response.userId : null;
-            userAvatar = (rs.data.response.userAvatar) ? rs.data.response.userAvatar : null;
-            username = (rs.data.response.username) ? rs.data.response.username : null;
-            userStatusId = (rs.data.response.userStatusId) ? rs.data.response.userStatusId : null;
-
-            if (rs.data.response.statusCode === 1) {
-
-                try {
-                    await db.promise().query(
-                        "INSERT INTO user_access_code_deliveries (email, delivery_status) VALUES (?, 'PENDING')",
-                        [email]
-                    );
-                } catch (trackErr) {
-                    console.error('[DELIVERY TRACK] Error insertando registro PENDING en sign-up:', trackErr.message);
-                }
-
-                /*let baseUrl = (process.env.NODE_ENV === 'production') ? process.env.APP_URL+":"+process.env.APP_PORT : process.env.APP_URL;
-                let url = baseUrl+"/activate-user-account?userId="+rs.data.response.userId+"&langId="+langId;*/
-                let emailParams = { activationCode: rs.data.response.activationCode, email: email, langId: langId };
-                let mailRs = await mail.newUserAccount(emailParams);
-
-                if (mailRs.statusCode === 4) {
-
-                    message = mailRs.message;
-                    status = mailRs.status;
-                    statusCode = mailRs.statusCode;
-
-                } else {
-
-                    message = langData.signUp.success;
-
-                }
-
-            } else if (rs.data.response.statusCode === 2) {
-
-                message = langData.signUp.error.alreadyRegisteredEmail;
-
-            } else if (rs.data.response.statusCode === 3) {
-
-                message = langData.signUp.warning.alreadyRegisteredUsername;
-
-            } else {
-
-                message = langData.signUp.error.other;
-
-            };
-
-            res.send({
-                avatar: userAvatar,
-                message: message,
-                status: status,
-                statusCode: statusCode,
-                userId: userId,
-                username: username,
-                userStatusId: userStatusId
+        // 2. Verificar si el correo o nombre de usuario ya existen en geekst.users (sin crear cuenta aún)
+        const [existingEmailRows] = await db.promise().query(
+            `SELECT user_id FROM \`${geekSchema}\`.users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1`,
+            [email]
+        );
+        if (existingEmailRows && existingEmailRows.length > 0) {
+            return res.send({
+                avatar: null,
+                message: langData.signUp.error.alreadyRegisteredEmail,
+                status: 'error',
+                statusCode: 2,
+                userId: null,
+                username: null,
+                userStatusId: null
             });
+        }
 
-        })
-        .catch(function (error) {
-            console.log(error);
+        const [existingUserRows] = await db.promise().query(
+            `SELECT user_id FROM \`${geekSchema}\`.users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?)) LIMIT 1`,
+            [username]
+        );
+        if (existingUserRows && existingUserRows.length > 0) {
+            return res.send({
+                avatar: null,
+                message: langData.signUp.warning.alreadyRegisteredUsername,
+                status: 'warning',
+                statusCode: 3,
+                userId: null,
+                username: null,
+                userStatusId: null
+            });
+        }
 
-            res.send(error);
+        // 3. Crear pre-registro temporal (NO se crea el usuario en geekst.users todavía)
+        await ensurePendingRegistrationsTable();
+        await db.promise().query(
+            `DELETE FROM pending_user_registrations WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) OR expires_at < NOW()`,
+            [email]
+        );
 
+        const activationCode = String(Math.floor(100000 + Math.random() * 900000));
+        const [pendingInsert] = await db.promise().query(
+            `INSERT INTO pending_user_registrations (email, username, activation_code, lang_id, expires_at) 
+             VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 15 MINUTE))`,
+            [email, username, activationCode, String(langId)]
+        );
+        const pendingRegId = pendingInsert.insertId;
+
+        // 4. Registrar seguimiento de entrega en user_access_code_deliveries
+        let deliveryId = null;
+        try {
+            const [delivInsert] = await db.promise().query(
+                "INSERT INTO user_access_code_deliveries (email, delivery_status) VALUES (?, 'PENDING')",
+                [email]
+            );
+            deliveryId = delivInsert.insertId;
+        } catch (trackErr) {
+            console.error('[DELIVERY TRACK] Error insertando registro PENDING en sign-up:', trackErr.message);
+        }
+
+        // 5. Enviar correo de activación vía Mailtrap
+        const mailRs = await mail.newUserAccount({
+            activationCode: activationCode,
+            email: email,
+            langId: langId
         });
+
+        if (mailRs.statusCode === 4) {
+            await db.promise().query('DELETE FROM pending_user_registrations WHERE id = ?', [pendingRegId]);
+            return res.send({
+                avatar: null,
+                message: mailRs.message,
+                status: mailRs.status,
+                statusCode: mailRs.statusCode,
+                userId: null,
+                username: null,
+                userStatusId: null
+            });
+        }
+
+        // 6. Esperar respuesta del webhook de Mailtrap antes de avanzar
+        const isSandbox = String(process.env.MAIL_HOST || '').toLowerCase().includes('sandbox');
+        const configuredWait = parseInt(process.env.SIGNUP_WEBHOOK_WAIT_MS, 10);
+        const maxWaitMs = !isNaN(configuredWait) ? configuredWait : (isSandbox ? 5000 : 12000);
+
+        const webhookOutcome = await waitForDeliveryWebhook(deliveryId, maxWaitMs, 1000);
+
+        if (webhookOutcome.deliveryStatus === 'EMAIL_NOT_FOUND') {
+            await db.promise().query('DELETE FROM pending_user_registrations WHERE id = ?', [pendingRegId]);
+            return res.send({
+                avatar: null,
+                deliveryStatus: 'EMAIL_NOT_FOUND',
+                message: 'El correo electrónico no existe o no puede recibir mensajes. Por favor verifica tu dirección e intenta nuevamente.',
+                status: 'error',
+                statusCode: 6,
+                userId: null,
+                username: null,
+                userStatusId: null
+            });
+        }
+
+        if (webhookOutcome.deliveryStatus === 'MAILBOX_FULL') {
+            await db.promise().query('DELETE FROM pending_user_registrations WHERE id = ?', [pendingRegId]);
+            return res.send({
+                avatar: null,
+                deliveryStatus: 'MAILBOX_FULL',
+                message: 'Tu bandeja de correo está llena y no puede recibir mensajes. Por favor libera espacio e intenta registrarte nuevamente.',
+                status: 'warning',
+                statusCode: 7,
+                userId: null,
+                username: null,
+                userStatusId: null
+            });
+        }
+
+        // Entregado o aún en tránsito: avanzar a la pantalla del código de activación
+        // (La cuenta definitiva solo se creará cuando el usuario ingrese el código correcto)
+        return res.send({
+            avatar: null,
+            deliveryStatus: webhookOutcome.deliveryStatus,
+            email: email,
+            message: langData.signUp.success,
+            pendingRegistration: true,
+            status: 'success',
+            statusCode: 1,
+            userId: null,
+            username: username,
+            userStatusId: 3
+        });
+
+    } catch (error) {
+        console.error('[SIGN-UP PRE-REG ERROR]:', error);
+        return res.status(500).send({
+            avatar: null,
+            message: langData.signUp.error.other,
+            status: 'error',
+            statusCode: 0,
+            userId: null,
+            username: null,
+            userStatusId: null
+        });
+    }
 
 });
 
