@@ -7,6 +7,7 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const { validateEmailDomain } = require('../utils/emailValidator.js');
+const { reactivateIfMailboxFull, resolveSuppressionCause } = require('../utils/mailtrapSuppressions.js');
 require('dotenv').config();
 
 const langs = (lang) => {
@@ -210,6 +211,7 @@ router.post('/activate-user-account', async function (req, res, next) {
                          WHERE id = ?`,
                         [newCode, pending.id]
                     );
+                    await reactivateIfMailboxFull(pending.email, db.promise());
                     try {
                         await db.promise().query(
                             "INSERT INTO user_access_code_deliveries (email, delivery_status) VALUES (?, 'PENDING')",
@@ -483,6 +485,9 @@ router.get('/get-access-code', async function (req, res, next) {
 
             } else if (statusCode === 1) {
 
+                // Si el correo estaba en Suppressions de Mailtrap por buzón lleno, reactivarlo automáticamente antes de reenviar
+                await reactivateIfMailboxFull(email, db.promise());
+
                 try {
                     await db.promise().query(
                         "INSERT INTO user_access_code_deliveries (email, delivery_status) VALUES (?, 'PENDING')",
@@ -575,10 +580,22 @@ router.post('/mailtrap-webhook', express.json(), async function (req, res) {
                     detailsLower.includes('bad destination') ||
                     detailsLower.includes('recipient address rejected');
 
+                const isSuppressionReject =
+                    detailsLower.includes('suppression') ||
+                    detailsLower.includes('suppressed');
+
                 let deliveryStatus = null;
+                let finalDetails = rawDetails || null;
 
                 if (eventType === 'delivery' || eventType === 'delivered') {
                     deliveryStatus = 'DELIVERED';
+                } else if ((eventType === 'reject' || eventType === 'suspension' || eventType === 'bounce') && isSuppressionReject) {
+                    // Consultar la causa real en Mailtrap Suppressions / historial local para no confundir buzón lleno con correo inexistente
+                    const suppressionInfo = await resolveSuppressionCause(email, db.promise());
+                    deliveryStatus = suppressionInfo.cause === 'MAILBOX_FULL' ? 'MAILBOX_FULL' : 'EMAIL_NOT_FOUND';
+                    if (suppressionInfo.details) {
+                        finalDetails = `${rawDetails} -> Real cause: ${suppressionInfo.details}`;
+                    }
                 } else if (eventType === 'bounce' || eventType === 'reject' || eventType === 'suspension') {
                     deliveryStatus = isMailboxFullMsg ? 'MAILBOX_FULL' : 'EMAIL_NOT_FOUND';
                 } else if (eventType === 'soft_bounce') {
@@ -591,7 +608,7 @@ router.post('/mailtrap-webhook', express.json(), async function (req, res) {
                          SET delivery_status = ?, error_details = ? 
                          WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) 
                          ORDER BY id DESC LIMIT 1;`,
-                        [deliveryStatus, rawDetails || null, email]
+                        [deliveryStatus, finalDetails, email]
                     );
                     if (deliveryStatus === 'EMAIL_NOT_FOUND' || deliveryStatus === 'MAILBOX_FULL') {
                         try {
@@ -1435,7 +1452,10 @@ router.post('/sign-up', async function (req, res, next) {
         );
         const pendingRegId = pendingInsert.insertId;
 
-        // 4. Registrar seguimiento de entrega en user_access_code_deliveries
+        // 4. Si el correo estaba en Suppressions de Mailtrap por buzón lleno, reactivarlo automáticamente antes de enviar
+        await reactivateIfMailboxFull(email, db.promise());
+
+        // 5. Registrar seguimiento de entrega en user_access_code_deliveries
         let deliveryId = null;
         try {
             const [delivInsert] = await db.promise().query(
@@ -1447,7 +1467,7 @@ router.post('/sign-up', async function (req, res, next) {
             console.error('[DELIVERY TRACK] Error insertando registro PENDING en sign-up:', trackErr.message);
         }
 
-        // 5. Enviar correo de activación vía Mailtrap
+        // 6. Enviar correo de activación vía Mailtrap
         const mailRs = await mail.newUserAccount({
             activationCode: activationCode,
             email: email,
