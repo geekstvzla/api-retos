@@ -1,6 +1,7 @@
 require('dotenv').config()
 let db = require('../config/database.js')
 const { calculateInstallmentsBreakdown } = require('../utils/installments.js');
+const { resolveGoogleMapsUrl } = require('../utils/googleMapsParser.js');
 
 const activeEvents = (params) => {
 
@@ -485,10 +486,39 @@ const eventDetail = (params) => {
                     }
                 });
 
+            } else if (!result || result.length === 0) {
+
+                resolve({ response: null });
+
             } else {
 
                 let modesParams = [result[0].event_edition_id, params[2]];
                 result[0].event_modes = await eventModalities(modesParams);
+
+                // Obtener URLs de mapa de salida y llegada (compatible incluso si arrival_place_url_map aún no existe en BD)
+                let rawDepartureMap = result[0].departure_place_url_map || null;
+                let rawArrivalMap = null;
+                try {
+                    const [mapRows] = await db.promise().query(
+                        `SELECT departure_place_url_map, arrival_place_url_map
+                         FROM event_edition
+                         WHERE event_edition_id = ? LIMIT 1`,
+                        [result[0].event_edition_id]
+                    );
+                    if (mapRows && mapRows.length > 0) {
+                        rawDepartureMap = mapRows[0].departure_place_url_map || rawDepartureMap;
+                        rawArrivalMap = mapRows[0].arrival_place_url_map || null;
+                    }
+                } catch (mapErr) {
+                    if (mapErr && mapErr.code !== 'ER_BAD_FIELD_ERROR') {
+                        console.error('Error fetching arrival_place_url_map:', mapErr.message);
+                    }
+                }
+
+                result[0].departure_place_url_map = rawDepartureMap;
+                result[0].arrival_place_url_map = rawArrivalMap;
+                result[0].departure_place_map = await resolveGoogleMapsUrl(rawDepartureMap, result[0].departure_place_name);
+                result[0].arrival_place_map = await resolveGoogleMapsUrl(rawArrivalMap, result[0].arrival_place_name);
 
                 resolve({ response: result[0] });
 
