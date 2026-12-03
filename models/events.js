@@ -36,8 +36,21 @@ const activeEvents = (params) => {
 
             } else {
 
+                const enrichedEvents = await Promise.all(
+                    (result || []).map(async (ev) => {
+                        const departurePlaceMap = await resolveGoogleMapsUrl(
+                            ev.departure_place_url_map,
+                            ev.departure_place_name
+                        );
+                        return {
+                            ...ev,
+                            departure_place_map: departurePlaceMap
+                        };
+                    })
+                );
+
                 resolve({
-                    events: result
+                    events: enrichedEvents
                 });
 
             }
