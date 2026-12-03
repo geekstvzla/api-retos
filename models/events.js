@@ -424,6 +424,12 @@ const eventDataForStorage = (params) => {
                 let currenciesParams = [result[0].event_edition_id, langId];
                 result[0].event_currencies = await eventEditionCurrencies(currenciesParams);
 
+                try {
+                    result[0].seo_meta = await getEventSeoMeta(result[0].event_slug, result[0].event_edition_id);
+                } catch (seoErr) {
+                    result[0].seo_meta = null;
+                }
+
                 resolve({
                     event: result[0]
                 });
@@ -1783,6 +1789,154 @@ const getEnrolledUserAcceptedTerms = (enrolledUserId) => {
     });
 };
 
+const formatSpanishEventDate = (rawDate) => {
+    if (!rawDate) return '';
+    const d = new Date(rawDate);
+    if (isNaN(d.getTime())) return '';
+    const months = [
+        'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+        'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
+    ];
+    return `${d.getDate()} de ${months[d.getMonth()]} de ${d.getFullYear()}`;
+};
+
+const getEventSeoMeta = async (slug, eventEditionId = null) => {
+    const cleanSlug = slug ? String(slug).trim() : '';
+    const cleanEditionId = (eventEditionId && /^\d+$/.test(String(eventEditionId).trim()))
+        ? parseInt(String(eventEditionId).trim(), 10)
+        : null;
+
+    if (!cleanSlug && !cleanEditionId) return null;
+
+    const whereParts = [];
+    const params = [];
+    if (cleanSlug) {
+        whereParts.push('e.slug = ?');
+        params.push(cleanSlug);
+    }
+    if (cleanEditionId) {
+        whereParts.push('ee.event_edition_id = ?');
+        params.push(cleanEditionId);
+    }
+    const whereClause = whereParts.join(' AND ');
+
+    let rows = [];
+    try {
+        const [res] = await db.promise().query(
+            `SELECT e.event_id, e.slug, e.title, e.short_description,
+                    ee.event_edition_id, ee.description AS edition,
+                    ee.meta_title, ee.meta_description,
+                    ee.featured_image, ee.banner_image,
+                    ee.distances, ee.departure_date, ee.departure_place_name, ee.arrival_place_name
+             FROM events e
+             INNER JOIN event_edition ee ON ee.event_id = e.event_id
+             WHERE ${whereClause}
+             ORDER BY ee.event_edition_id DESC
+             LIMIT 1`,
+            params
+        );
+        rows = res;
+    } catch (err) {
+        // Fallback por si las columnas meta_title / meta_description aún no se han creado en BD
+        if (err && err.code === 'ER_BAD_FIELD_ERROR') {
+            const [res] = await db.promise().query(
+                `SELECT e.event_id, e.slug, e.title, e.short_description,
+                        ee.event_edition_id, ee.description AS edition,
+                        NULL AS meta_title, NULL AS meta_description,
+                        ee.featured_image, ee.banner_image,
+                        ee.distances, ee.departure_date, ee.departure_place_name, ee.arrival_place_name
+                 FROM events e
+                 INNER JOIN event_edition ee ON ee.event_id = e.event_id
+                 WHERE ${whereClause}
+                 ORDER BY ee.event_edition_id DESC
+                 LIMIT 1`,
+                params
+            );
+            rows = res;
+        } else {
+            throw err;
+        }
+    }
+
+    if (!rows || rows.length === 0) return null;
+
+    const row = rows[0];
+    const apiPublic = String(process.env.API_PUBLIC || 'https://api.sumandokilometros.com.ve').replace(/\/+$/, '');
+    const appPublic = String(process.env.APP_URL || 'https://sumandokilometros.com.ve').replace(/\/+$/, '');
+
+    const eventTitle = String(row.title || 'Evento').trim();
+    const edition = row.edition ? String(row.edition).trim() : '';
+    const distances = row.distances ? String(row.distances).trim() : '';
+    const departureDateStr = formatSpanishEventDate(row.departure_date);
+    const departurePlace = row.departure_place_name ? String(row.departure_place_name).trim() : '';
+    const shortDesc = row.short_description ? String(row.short_description).trim() : '';
+
+    const defaultTitle = `${eventTitle}${edition ? ` (${edition})` : ''} | Sumando Kilómetros`;
+
+    let defaultDescription = '';
+    if (shortDesc) {
+        defaultDescription = shortDesc;
+    } else {
+        const parts = [`Inscríbete en ${eventTitle}${edition ? ` ${edition}` : ''}.`];
+        if (distances) parts.push(`Distancias: ${distances}.`);
+        if (departureDateStr) parts.push(`Fecha: ${departureDateStr}.`);
+        if (departurePlace) parts.push(`Salida: ${departurePlace}.`);
+        parts.push('¡Asegura tu cupo en Sumando Kilómetros!');
+        defaultDescription = parts.join(' ');
+    }
+
+    const finalTitle = (row.meta_title && String(row.meta_title).trim() !== '')
+        ? String(row.meta_title).trim()
+        : defaultTitle;
+    const finalDescription = (row.meta_description && String(row.meta_description).trim() !== '')
+        ? String(row.meta_description).trim()
+        : defaultDescription;
+
+    const hasImage = Boolean(
+        (row.featured_image && String(row.featured_image).trim() !== '') ||
+        (row.banner_image && String(row.banner_image).trim() !== '')
+    );
+
+    const ogImageUrl = hasImage
+        ? `${apiPublic}/events/og-image/${row.event_edition_id}`
+        : `${apiPublic}/images/banners/baner_hiking.webp`;
+
+    const rawImagePath = row.featured_image || row.banner_image || '';
+    const rawImageUrl = rawImagePath
+        ? `${apiPublic}/images/events/${String(rawImagePath).replace(/^\/+/, '')}`
+        : `${apiPublic}/images/banners/baner_hiking.webp`;
+
+    const canonicalUrl = `${appPublic}/event/${encodeURIComponent(row.slug)}${cleanEditionId ? `?eventEditionId=${row.event_edition_id}` : ''}`;
+
+    return {
+        eventId: row.event_id,
+        eventEditionId: row.event_edition_id,
+        slug: row.slug,
+        eventTitle,
+        edition,
+        title: finalTitle,
+        description: finalDescription,
+        image: ogImageUrl,
+        rawImage: rawImageUrl,
+        imageType: hasImage ? 'image/jpeg' : 'image/webp',
+        imageWidth: 1200,
+        imageHeight: 630,
+        url: canonicalUrl,
+        siteName: 'Sumando Kilómetros'
+    };
+};
+
+const getEventOgImagePath = async (eventEditionId) => {
+    const cleanId = parseInt(eventEditionId, 10);
+    if (isNaN(cleanId)) return null;
+    const [rows] = await db.promise().query(
+        `SELECT featured_image, banner_image FROM event_edition WHERE event_edition_id = ? LIMIT 1`,
+        [cleanId]
+    );
+    if (!rows || rows.length === 0) return null;
+    return rows[0].featured_image || rows[0].banner_image || null;
+};
+
 module.exports = {
     activeEvents,
     checkPermissionSeeParticipantsList,
@@ -1801,6 +1955,8 @@ module.exports = {
     eventModalityKits,
     getEditionAccessoriesList,
     getEventEditionPurchasedAccessoriesMap,
+    getEventOgImagePath,
+    getEventSeoMeta,
     kitItems,
     kitItemsExchange,
     payEventParticipantsList,

@@ -735,4 +735,84 @@ router.get('/enrolled-user-terms', async function (req, res, next) {
     }
 });
 
+/* GET SEO & Open Graph metadata for an event / edition */
+router.get('/seo-meta', async function (req, res) {
+    try {
+        const slug = req.query.slug ? String(req.query.slug).trim() : '';
+        const eventEditionId = req.query.eventEditionId || req.query.editionId || null;
+
+        if (!slug && !eventEditionId) {
+            return res.status(400).send({
+                status: 'error',
+                statusCode: 0,
+                message: 'Debe indicar slug o eventEditionId.'
+            });
+        }
+
+        const meta = await eventsModel.getEventSeoMeta(slug, eventEditionId);
+        if (!meta) {
+            return res.status(404).send({
+                status: 'error',
+                statusCode: 0,
+                message: 'Evento no encontrado.'
+            });
+        }
+
+        res.set('Cache-Control', 'public, max-age=300');
+        return res.send({
+            status: 'success',
+            statusCode: 1,
+            meta
+        });
+    } catch (err) {
+        console.error('Error in /events/seo-meta:', err);
+        return res.status(500).send({
+            status: 'error',
+            statusCode: 0,
+            message: 'Error obteniendo metadatos SEO del evento.'
+        });
+    }
+});
+
+/* GET optimized JPEG 1200x630 Open Graph image for WhatsApp & Social Media */
+router.get('/og-image/:eventEditionId', async function (req, res) {
+    try {
+        const relPath = await eventsModel.getEventOgImagePath(req.params.eventEditionId);
+        const eventsDir = path.resolve(__dirname, '../public/images/events');
+        const fallbackBanner = path.resolve(__dirname, '../public/images/banners/baner_hiking.webp');
+
+        let sourcePath = fallbackBanner;
+        if (relPath) {
+            const candidate = path.resolve(eventsDir, String(relPath).replace(/^\/+/, ''));
+            if (candidate.startsWith(eventsDir)) {
+                try {
+                    await fs.access(candidate);
+                    sourcePath = candidate;
+                } catch (_) {
+                    // Si no existe la imagen específica, usar el banner por defecto
+                }
+            }
+        }
+
+        try {
+            const sharp = require('sharp');
+            const jpegBuffer = await sharp(sourcePath)
+                .resize(1200, 630, { fit: 'cover', position: 'centre' })
+                .jpeg({ quality: 82, progressive: true })
+                .toBuffer();
+
+            res.set('Content-Type', 'image/jpeg');
+            res.set('Cache-Control', 'public, max-age=86400');
+            return res.send(jpegBuffer);
+        } catch (sharpErr) {
+            console.warn('Sharp OG conversion fallback:', sharpErr.message);
+            res.set('Cache-Control', 'public, max-age=86400');
+            return res.sendFile(sourcePath);
+        }
+    } catch (err) {
+        console.error('Error in /events/og-image:', err);
+        return res.status(404).send('Not found');
+    }
+});
+
 module.exports = router;
