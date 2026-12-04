@@ -810,6 +810,7 @@ const reportEnrollmentInstallment = (params) => {
             paymentMethodId = 1,
             amount = null,
             voucherFile = null,
+            applyReferralBalance = false,
             langId = 'esp'
         } = params;
 
@@ -1004,7 +1005,21 @@ const reportEnrollmentInstallment = (params) => {
 
                 // 4. Actualizar o Insertar cada cuota en la base de datos
                 const { calculateInstallmentsBreakdown } = require('../utils/installments.js');
+                const referralsModel = require('./referrals.js');
                 const breakdownData = calculateInstallmentsBreakdown(enrollment.kit_price, enrollment.payment_installments, enrollment.payment_installments_config);
+
+                let remainingReferralBalance = 0;
+                let totalReferralApplied = 0;
+                if (applyReferralBalance) {
+                    try {
+                        const refSum = await referralsModel.getUserReferralSummary(eventEditionId, userId);
+                        if (refSum && refSum.enabled && refSum.availableBalance > 0) {
+                            remainingReferralBalance = Number(refSum.availableBalance) || 0;
+                        }
+                    } catch (refErr) {
+                        console.error('[REFERRALS] Error consultando saldo para cuotas:', refErr.message);
+                    }
+                }
 
                 for (const cNum of cuotasList) {
                     const existingRow = existingMap[cNum];
@@ -1020,6 +1035,36 @@ const reportEnrollmentInstallment = (params) => {
                         cuotaAmount = instBreakdown.amount;
                     }
 
+                    let opNumForCuota = operationNumber;
+
+                    // Aplicar saldo de referidos solo a cuotas nuevas (no modificaciones de cuotas ya reportadas)
+                    if (!existingRow && applyReferralBalance && remainingReferralBalance > 0 && cuotaAmount !== null && Number(cuotaAmount) > 0) {
+                        const baseCuotaAmount = Number(cuotaAmount);
+                        const discountToApply = Math.round(Math.min(remainingReferralBalance, baseCuotaAmount) * 100) / 100;
+                        if (discountToApply > 0) {
+                            try {
+                                const redRes = await referralsModel.redeemReferralBalance({
+                                    eventEditionId,
+                                    userId,
+                                    enrolledUserId,
+                                    installmentNumber: cNum,
+                                    requestedAmount: discountToApply,
+                                    redemptionType: 'INSTALLMENT'
+                                });
+                                if (redRes && redRes.applied > 0) {
+                                    remainingReferralBalance = Math.max(0, Math.round((remainingReferralBalance - redRes.applied) * 100) / 100);
+                                    totalReferralApplied = Math.round((totalReferralApplied + redRes.applied) * 100) / 100;
+                                    cuotaAmount = Math.max(0, Math.round((baseCuotaAmount - redRes.applied) * 100) / 100);
+                                    if (cuotaAmount === 0 && !opNumForCuota) {
+                                        opNumForCuota = 'SALDO-REFERIDOS';
+                                    }
+                                }
+                            } catch (redErr) {
+                                console.error(`[REFERRALS] Error canjeando saldo en cuota #${cNum}:`, redErr.message);
+                            }
+                        }
+                    }
+
                     if (existingRow) {
                         let updateQuery = `UPDATE event_edition_reported_payment
                                            SET payment_method_id = ?,
@@ -1030,7 +1075,7 @@ const reportEnrollmentInstallment = (params) => {
                                                status_id = 1
                                            WHERE event_edition_reported_payment_id = ?;`;
                         await new Promise((res) => {
-                            db.query(updateQuery, [paymentMethodId, paymentDay, operationNumber, cuotaAmount, vFile, existingRow.event_edition_reported_payment_id], res);
+                            db.query(updateQuery, [paymentMethodId, paymentDay, opNumForCuota, cuotaAmount, vFile, existingRow.event_edition_reported_payment_id], res);
                         });
                     } else {
                         let insertQuery = `INSERT INTO event_edition_reported_payment(
@@ -1046,7 +1091,7 @@ const reportEnrollmentInstallment = (params) => {
                                                status_id
                                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1);`;
                         await new Promise((res) => {
-                            db.query(insertQuery, [enrolledUserId, dbUserId, eventEditionId, paymentMethodId, paymentDay, operationNumber, cuotaAmount, vFile, cNum], res);
+                            db.query(insertQuery, [enrolledUserId, dbUserId, eventEditionId, paymentMethodId, paymentDay, opNumForCuota, cuotaAmount, vFile, cNum], res);
                         });
                     }
                 }
@@ -1099,6 +1144,8 @@ const reportEnrollmentInstallment = (params) => {
                             ? `Cuota #${cuotasList[0]}` 
                             : `Cuotas #${cuotasList.join(' y #')}`;
 
+                        const baseAmountNum = amount !== null && amount !== undefined ? parseFloat(amount) : null;
+                        const netInstallmentNum = baseAmountNum !== null ? Math.max(0, Math.round((baseAmountNum - totalReferralApplied) * 100) / 100) : null;
                         const emailParams = {
                             email: toEmails,
                             userName: userName,
@@ -1106,10 +1153,13 @@ const reportEnrollmentInstallment = (params) => {
                             eventTitle: eventTitle,
                             eventEdition: eventEdition,
                             installmentsLabel: installmentsLabel,
-                            operationNumber: operationNumber,
+                            operationNumber: operationNumber || (totalReferralApplied > 0 ? 'SALDO-REFERIDOS' : ''),
                             paymentDay: paymentDay,
                             paymentMethod: paymentMethodName,
-                            amount: amount ? parseFloat(amount).toFixed(2) : null,
+                            originalAmount: baseAmountNum !== null ? baseAmountNum.toFixed(2) : null,
+                            referralDiscountApplied: totalReferralApplied > 0 ? totalReferralApplied.toFixed(2) : null,
+                            isFullyCoveredByReferrals: totalReferralApplied > 0 && netInstallmentNum !== null && netInstallmentNum <= 0,
+                            amount: netInstallmentNum !== null ? netInstallmentNum.toFixed(2) : null,
                             currencySymbol: currencySymbol,
                             isModification: isModification,
                             isAdvance: isAdvance,
@@ -1155,16 +1205,20 @@ const reportEnrollmentInstallment = (params) => {
                 }
 
                 const cuotasFeedbackLabel = cuotasList.length === 1 ? `Cuota #${cuotasList[0]}` : `Cuotas #${cuotasList.join(', #')}`;
+                const referralNote = totalReferralApplied > 0
+                    ? ` (Saldo de referidos aplicado: ${currencySymbol}${totalReferralApplied.toFixed(2)})`
+                    : '';
                 return resolve({
                     response: {
                         status: 'success',
-                        message: isModification
+                        message: (isModification
                             ? `Comprobante de ${cuotasFeedbackLabel} modificado exitosamente.`
-                            : `Comprobante de ${cuotasFeedbackLabel} registrado exitosamente.`,
+                            : `Comprobante de ${cuotasFeedbackLabel} registrado exitosamente.`) + referralNote,
                         voucherUrl: primaryVoucherUrl,
                         voucherFile: primaryVoucherFileName,
                         installmentNumber: firstCuota,
-                        targetInstallments: cuotasList
+                        targetInstallments: cuotasList,
+                        referralDiscountApplied: totalReferralApplied
                     }
                 });
             });

@@ -75,11 +75,24 @@ block content
         tr
             td.label Método de pago
             td= paymentMethod
-        if amount
+        if referralDiscountApplied
+            if originalAmount
+                tr
+                    td.label Monto original de cuota(s)
+                    td #{currencySymbol || '$'} #{originalAmount}
             tr
-                td.label Monto total reportado
+                td.label Descuento por referidos
+                td(style="color: #047857; font-weight: bold;")
+                    | - #{currencySymbol || '$'} #{referralDiscountApplied}
+        if amount !== null && amount !== undefined
+            tr
+                td.label #{referralDiscountApplied ? 'Monto neto pagado' : 'Monto total reportado'}
                 td(style="font-size: 16px; color: #16a34a; font-weight: bold;")
                     | #{currencySymbol || '$'} #{amount}
 
-    p.message(style="margin-top: 20px; font-size: 13px; color: #64748b;")
-        | Se ha adjuntado el comprobante de pago a este correo para tu revisión y validación administrativa.
+    if isFullyCoveredByReferrals
+        p.message(style="margin-top: 20px; font-size: 13px; color: #065f46; font-weight: 600;")
+            | Esta(s) cuota(s) fue(ron) cubierta(s) al 100% con saldo de referidos, por lo que no requiere comprobante bancario.
+    else
+        p.message(style="margin-top: 20px; font-size: 13px; color: #64748b;")
+            | Se ha adjuntado el comprobante de pago a este correo para tu revisión y validación administrativa.

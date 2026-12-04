@@ -6,6 +6,7 @@ var mail = require('../models/emails.js');
 var eventsModel = require('../models/events.js');
 var productsModel = require('../models/products.js');
 var teamsModel = require('../models/teams.js');
+var referralsModel = require('../models/referrals.js');
 const axios = require('axios');
 require('dotenv').config();
 
@@ -290,7 +291,51 @@ router.post('/user-enroll', async function (req, res, next) {
     let userLastName = cleanStr(req.body.userLastName);
     let voucherFile = (req.files) ? req.files.voucherFile : '';
     let fileExt = (req.files && voucherFile && voucherFile.name) ? (voucherFile.name.split('.').at(-1)) : '';
+    let referralCode = cleanStr(req.body.referralCode);
+    let applyReferralDiscount = (req.body.applyReferralDiscount === 'true' || req.body.applyReferralDiscount === true || req.body.applyReferralDiscount === '1');
     const langData = langs(langId);
+
+    // Calcular descuento de saldo de referidos aplicable a la inscripción / cuota #1
+    let plannedReferralDiscount = 0;
+    let firstInstallmentBaseAmount = 0;
+    let isFullyCoveredByReferrals = false;
+
+    if (applyReferralDiscount && editionId && userId && kitId) {
+        try {
+            const dbConn = require('../config/database.js');
+            const [kitRows] = await dbConn.promise().query(
+                `SELECT eemk.price, COALESCE(eemk.payment_installments_config, ee.payment_installments_config) AS installments_config
+                 FROM event_edition_mode_kit eemk
+                 INNER JOIN event_edition ee ON ee.event_edition_id = ?
+                 WHERE eemk.event_edition_mode_kit_id = ?
+                 LIMIT 1`,
+                [editionId, kitId]
+            );
+            if (kitRows && kitRows.length > 0 && Number(kitRows[0].price) > 0) {
+                const breakdown = eventsModel.calculateInstallmentsBreakdown(
+                    kitRows[0].price,
+                    paymentInstallments,
+                    kitRows[0].installments_config
+                );
+                firstInstallmentBaseAmount = (breakdown && breakdown.installments && breakdown.installments.length > 0)
+                    ? Number(breakdown.installments[0].amount)
+                    : Number(kitRows[0].price);
+
+                const refSummary = await referralsModel.getUserReferralSummary(editionId, userId);
+                if (refSummary && refSummary.enabled && refSummary.availableBalance > 0) {
+                    plannedReferralDiscount = Math.round(Math.min(refSummary.availableBalance, firstInstallmentBaseAmount) * 100) / 100;
+                    if (plannedReferralDiscount >= firstInstallmentBaseAmount && firstInstallmentBaseAmount > 0) {
+                        isFullyCoveredByReferrals = true;
+                        if (!operationNumber) {
+                            operationNumber = `REFERIDOS-${Date.now().toString().slice(-6)}`;
+                        }
+                    }
+                }
+            }
+        } catch (refCalcErr) {
+            console.error('[REFERRALS] Error calculando descuento en /user-enroll:', refCalcErr.message);
+        }
+    }
 
     let selectedAccessories = [];
     if (req.body.selectedAccessories) {
@@ -376,6 +421,51 @@ router.post('/user-enroll', async function (req, res, next) {
                 await eventsModel.recordAcceptedTerms(enrolledUserId, editionId, acceptedTerms, userId, clientIp, userAgent);
             } catch (termsErr) {
                 console.error("Error registrando términos aceptados:", termsErr);
+            }
+
+            // Canjear saldo de referidos si el participante aplicó descuento en su inscripción
+            if (plannedReferralDiscount > 0) {
+                try {
+                    const redeemed = await referralsModel.redeemReferralBalance({
+                        eventEditionId: editionId,
+                        userId: userId,
+                        enrolledUserId: enrolledUserId,
+                        installmentNumber: 1,
+                        requestedAmount: plannedReferralDiscount,
+                        redemptionType: 'ENROLLMENT'
+                    });
+                    if (redeemed && redeemed.applied > 0) {
+                        data.response.referralDiscountApplied = redeemed.applied;
+                        const netPaid = Math.max(0, Math.round((firstInstallmentBaseAmount - redeemed.applied) * 100) / 100);
+                        const dbConn = require('../config/database.js');
+                        await dbConn.promise().query(
+                            `UPDATE event_edition_reported_payment
+                             SET amount = ?
+                             WHERE event_edition_enrolled_user_id = ?
+                               AND COALESCE(installment_number, 1) = 1
+                             ORDER BY event_edition_reported_payment_id DESC
+                             LIMIT 1`,
+                            [netPaid, enrolledUserId]
+                        );
+                    }
+                } catch (redeemErr) {
+                    console.error('[REFERRALS] Error canjeando saldo en inscripción:', redeemErr.message);
+                }
+            }
+
+            // Acreditar automáticamente recompensa al referente si se inscribió con un enlace ?ref=...
+            if (referralCode) {
+                try {
+                    const refResult = await referralsModel.recordReferralOnEnrollment({
+                        eventEditionId: editionId,
+                        refCode: referralCode,
+                        referredUserId: userId,
+                        referredEnrolledUserId: enrolledUserId
+                    });
+                    data.response.referralAccredited = refResult;
+                } catch (refErr) {
+                    console.error('[REFERRALS] Error registrando referido:', refErr.message);
+                }
             }
         }
 
@@ -530,6 +620,18 @@ router.post('/user-enroll', async function (req, res, next) {
                 ? data.response.contacts.map(item => item.email).filter(Boolean).join(', ')
                 : '';
 
+            const referralDiscountNum = Number(data.response.referralDiscountApplied || 0);
+            const baseChargeNum = firstInstallmentBaseAmount > 0
+                ? firstInstallmentBaseAmount
+                : (calcInstallmentAmount ? parseFloat(calcInstallmentAmount) : (enrolledInfo && enrolledInfo.kit_price ? parseFloat(enrolledInfo.kit_price) : 0));
+            const netPaidNum = Math.max(0, Math.round((baseChargeNum - referralDiscountNum) * 100) / 100);
+            const referralEmailFields = {
+                referralDiscountApplied: referralDiscountNum > 0 ? referralDiscountNum.toFixed(2) : null,
+                enrollmentBaseAmount: baseChargeNum > 0 ? baseChargeNum.toFixed(2) : null,
+                netAmountPaid: netPaidNum.toFixed(2),
+                isFullyCoveredByReferrals: referralDiscountNum > 0 && netPaidNum <= 0
+            };
+
             var emailParams = {
                 email: toEmails,
                 enrollNumber: data.response.enrollData ? data.response.enrollData.enrollNumber : '',
@@ -543,7 +645,8 @@ router.post('/user-enroll', async function (req, res, next) {
                 installmentsBreakdown: installmentsBreakdown,
                 hasCustomInstallments: hasCustomInstallments,
                 currencySymbol: enrolledInfo ? (enrolledInfo.currency_symbol || '$') : '$',
-                kitPrice: enrolledInfo ? enrolledInfo.kit_price : null
+                kitPrice: enrolledInfo ? enrolledInfo.kit_price : null,
+                ...referralEmailFields
             };
 
             if (voucherFile !== '') {
@@ -577,7 +680,8 @@ router.post('/user-enroll', async function (req, res, next) {
                 installmentsBreakdown: installmentsBreakdown,
                 hasCustomInstallments: hasCustomInstallments,
                 currencySymbol: enrolledInfo ? (enrolledInfo.currency_symbol || '$') : '$',
-                kitPrice: enrolledInfo ? enrolledInfo.kit_price : null
+                kitPrice: enrolledInfo ? enrolledInfo.kit_price : null,
+                ...referralEmailFields
             };
 
             if (userEmail) {
@@ -812,6 +916,67 @@ router.get('/og-image/:eventEditionId', async function (req, res) {
     } catch (err) {
         console.error('Error in /events/og-image:', err);
         return res.status(404).send('Not found');
+    }
+});
+
+/* GET referral program summary & user balance for an event edition */
+router.get('/referral-summary', async function (req, res) {
+    try {
+        const eventEditionId = req.query.eventEditionId || req.query.editionId;
+        const userId = req.query.userId || null;
+
+        if (!eventEditionId) {
+            return res.status(400).send({
+                status: 'error',
+                statusCode: 0,
+                message: 'ID de edición requerido.'
+            });
+        }
+
+        const summary = await referralsModel.getUserReferralSummary(eventEditionId, userId);
+        if (!summary) {
+            return res.status(404).send({
+                status: 'error',
+                statusCode: 0,
+                message: 'Edición no encontrada.'
+            });
+        }
+
+        return res.send({
+            status: 'success',
+            statusCode: 1,
+            summary
+        });
+    } catch (err) {
+        console.error('Error in /events/referral-summary:', err);
+        return res.status(500).send({
+            status: 'error',
+            statusCode: 0,
+            message: 'Error consultando información de referidos.'
+        });
+    }
+});
+
+/* GET validate a referral link (?ref=...) for an event edition */
+router.get('/validate-referral', async function (req, res) {
+    try {
+        const eventEditionId = req.query.eventEditionId || req.query.editionId;
+        const refCode = req.query.ref || req.query.referralCode || '';
+        const userId = req.query.userId || null;
+
+        const result = await referralsModel.validateReferralLink(eventEditionId, refCode, userId);
+        return res.send({
+            status: 'success',
+            statusCode: 1,
+            ...result
+        });
+    } catch (err) {
+        console.error('Error in /events/validate-referral:', err);
+        return res.status(500).send({
+            status: 'error',
+            statusCode: 0,
+            valid: false
+        });
     }
 });
 

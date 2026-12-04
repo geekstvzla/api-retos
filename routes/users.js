@@ -3,6 +3,7 @@ var router = express.Router();
 var db = require('../config/database.js');
 var mail = require('../models/emails.js');
 var usersModel = require('../models/users.js');
+var referralsModel = require('../models/referrals.js');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
@@ -833,6 +834,13 @@ router.get('/get-my-event-info-enrollment', async function (req, res, next) {
         let params = [langId, eventEditionId, userId];
 
         let data = await usersModel.myEvetInfoEnrollment(params);
+        if (data && typeof data === 'object' && eventEditionId && userId) {
+            try {
+                data.referralSummary = await referralsModel.getUserReferralSummary(eventEditionId, userId);
+            } catch (refErr) {
+                console.error('[REFERRALS] Error adjuntando resumen en get-my-event-info-enrollment:', refErr.message);
+            }
+        }
         res.send(data);
     } catch (err) {
         console.error("Error en get-my-event-info-enrollment:", err);
@@ -892,6 +900,7 @@ router.post('/report-enrollment-installment', async function (req, res, next) {
         const paymentMethodId = req.body.paymentMethodId ? Number(req.body.paymentMethodId) : 1;
         const amount = req.body.amount ? parseFloat(req.body.amount) : null;
         const voucherFile = req.files ? (req.files.voucherFile || req.files.file) : null;
+        const applyReferralBalance = (req.body.applyReferralBalance === 'true' || req.body.applyReferralBalance === true || req.body.applyReferralBalance === '1');
 
         if (!userId || !eventEditionId) {
             return res.status(400).json({
@@ -912,6 +921,7 @@ router.post('/report-enrollment-installment', async function (req, res, next) {
             paymentMethodId,
             amount,
             voucherFile,
+            applyReferralBalance,
             langId
         });
 

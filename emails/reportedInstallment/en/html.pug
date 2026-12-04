@@ -75,11 +75,24 @@ block content
         tr
             td.label Payment method
             td= paymentMethod
-        if amount
+        if referralDiscountApplied
+            if originalAmount
+                tr
+                    td.label Original installment(s) amount
+                    td #{currencySymbol || '$'} #{originalAmount}
             tr
-                td.label Total amount
+                td.label Referral discount
+                td(style="color: #047857; font-weight: bold;")
+                    | - #{currencySymbol || '$'} #{referralDiscountApplied}
+        if amount !== null && amount !== undefined
+            tr
+                td.label #{referralDiscountApplied ? 'Net amount paid' : 'Total amount'}
                 td(style="font-size: 16px; color: #16a34a; font-weight: bold;")
                     | #{currencySymbol || '$'} #{amount}
 
-    p.message(style="margin-top: 20px; font-size: 13px; color: #64748b;")
-        | The payment voucher is attached to this email for your review and administrative verification.
+    if isFullyCoveredByReferrals
+        p.message(style="margin-top: 20px; font-size: 13px; color: #065f46; font-weight: 600;")
+            | This installment was covered 100% with accumulated referral balance, so no bank voucher is required.
+    else
+        p.message(style="margin-top: 20px; font-size: 13px; color: #64748b;")
+            | The payment voucher is attached to this email for your review and administrative verification.

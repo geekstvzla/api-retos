@@ -37,7 +37,11 @@ const congratsForEnroll = async (params) => {
         installmentsBreakdown: params.installmentsBreakdown,
         hasCustomInstallments: params.hasCustomInstallments,
         currencySymbol: params.currencySymbol,
-        kitPrice: params.kitPrice
+        kitPrice: params.kitPrice,
+        referralDiscountApplied: params.referralDiscountApplied || null,
+        enrollmentBaseAmount: params.enrollmentBaseAmount || null,
+        netAmountPaid: params.netAmountPaid || null,
+        isFullyCoveredByReferrals: !!params.isFullyCoveredByReferrals
     };
     params.template = 'congratsForEnroll/' + locale;
 
@@ -92,6 +96,7 @@ const newUserEnroll = async (params) => {
     params.from = '"Sumando Kilometros" <contacto@sumandokilometros.com.ve>';
     params.lang = locale;
     params.locals = {
+        enrollNumber: params.enrollNumber,
         eventEdition: params.eventEdition,
         eventTitle: params.eventTitle,
         userName: params.userName,
@@ -101,7 +106,11 @@ const newUserEnroll = async (params) => {
         installmentsBreakdown: params.installmentsBreakdown,
         hasCustomInstallments: params.hasCustomInstallments,
         currencySymbol: params.currencySymbol,
-        kitPrice: params.kitPrice
+        kitPrice: params.kitPrice,
+        referralDiscountApplied: params.referralDiscountApplied || null,
+        enrollmentBaseAmount: params.enrollmentBaseAmount || null,
+        netAmountPaid: params.netAmountPaid || null,
+        isFullyCoveredByReferrals: !!params.isFullyCoveredByReferrals
     };
     params.template = 'newUserEnroll/' + locale;
 
@@ -356,6 +365,9 @@ const reportedInstallment = async (params) => {
         operationNumber: params.operationNumber,
         paymentDay: params.paymentDay,
         paymentMethod: params.paymentMethod,
+        originalAmount: params.originalAmount || null,
+        referralDiscountApplied: params.referralDiscountApplied || null,
+        isFullyCoveredByReferrals: !!params.isFullyCoveredByReferrals,
         amount: params.amount,
         currencySymbol: params.currencySymbol,
         isModification: !!params.isModification,
