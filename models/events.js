@@ -167,6 +167,7 @@ const donationEventParticipantsList = (params) => {
                                   u.document_id,
                                   u.first_name,
                                   u.last_name,
+                                  COALESCE(NULLIF(TRIM(u.nickname), ''), '-') AS nickname,
                                   u.phone_number,
                                   u.email,
                                   (
@@ -876,6 +877,7 @@ const payEventParticipantsList = (params) => {
                                   u.document_id,
                                   u.first_name,
                                   u.last_name,
+                                  COALESCE(NULLIF(TRIM(u.nickname), ''), '-') AS nickname,
                                   u.phone_number,
                                   u.email,
                                   (
